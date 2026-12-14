@@ -108,10 +108,12 @@ window.__ModuleLoader__.load({
 @keyframes rsc-fade-out{0%{opacity:1;transform:none}100%{opacity:0;transform:scale(.96)}}
 @keyframes rsc-list-in{0%{opacity:0;transform:translateY(6px) scale(.98)}100%{opacity:1;transform:none}}
 .rsc-toolbar{display:flex;align-items:center;background:var(--dsw-alias-bg-base);border-radius:var(--dsw-radius-lg,12px);box-shadow:${ELEVATION};padding:${TOOLBAR_PAD_Y}px 4px;white-space:nowrap;user-select:none}
-.rsc-native{display:inline-flex;align-items:center;white-space:nowrap;font-size:13px}
+/* message-quotes renders its Quote button before the selection-actions slot. */
+[data-selection-action-bar]:has(.rsc-native) > button[aria-label]:first-child{display:none}
+.rsc-native{display:inline-flex;align-items:center;white-space:nowrap;font-size:13px;padding:${TOOLBAR_PAD_Y}px 4px}
 .rsc-native button,.rsc-toolbar button{border:0;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;padding:${TOOLBAR_BUTTON_PAD_Y}px 10px;border-radius:var(--dsw-radius-sm,6px);cursor:pointer}
 .rsc-native button:hover,.rsc-toolbar button:hover{background:var(--dsw-alias-interactive-bg-hover)}
-.rsc-toolbar .rsc-sep{width:1px;align-self:stretch;margin:5px 2px;background:var(--dsw-alias-border-l2)}
+.rsc-native .rsc-sep,.rsc-toolbar .rsc-sep{width:1px;align-self:stretch;margin:5px 2px;background:var(--dsw-alias-border-l2)}
 .rsc-pop{position:relative;box-sizing:border-box;width:360px;max-width:calc(100vw - 24px);background:var(--dsw-alias-bg-base);border-radius:var(--dsw-radius-xl,16px);box-shadow:${ELEVATION};padding:12px 12px 8px}
 .rsc-pop.rsc-closable .rsc-quote{margin-right:24px}
 .rsc-pop-close{position:absolute;top:8px;right:8px;width:24px;height:24px}
@@ -887,6 +889,7 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
           };
           return h('span', { className: 'rsc-native', onPointerDown: (event) => event.preventDefault() },
             h('button', { type: 'button', onClick: () => act(false) }, t('toolbar.sideChat')),
+            h('span', { className: 'rsc-sep' }),
             h('button', { type: 'button', onClick: () => act(true) }, t('toolbar.reply')));
         }
         ctx.slots.inject('conversation.chat.selection-actions', () => ctx.slots.register({
