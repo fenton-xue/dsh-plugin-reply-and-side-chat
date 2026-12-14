@@ -108,8 +108,9 @@ window.__ModuleLoader__.load({
 @keyframes rsc-fade-out{0%{opacity:1;transform:none}100%{opacity:0;transform:scale(.96)}}
 @keyframes rsc-list-in{0%{opacity:0;transform:translateY(6px) scale(.98)}100%{opacity:1;transform:none}}
 .rsc-toolbar{display:flex;align-items:center;background:var(--dsw-alias-bg-base);border-radius:var(--dsw-radius-lg,12px);box-shadow:${ELEVATION};padding:${TOOLBAR_PAD_Y}px 4px;white-space:nowrap;user-select:none}
-.rsc-toolbar button{border:0;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;padding:${TOOLBAR_BUTTON_PAD_Y}px 10px;border-radius:var(--dsw-radius-sm,6px);cursor:pointer}
-.rsc-toolbar button:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.rsc-native{display:inline-flex;align-items:center;white-space:nowrap;font-size:13px}
+.rsc-native button,.rsc-toolbar button{border:0;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;padding:${TOOLBAR_BUTTON_PAD_Y}px 10px;border-radius:var(--dsw-radius-sm,6px);cursor:pointer}
+.rsc-native button:hover,.rsc-toolbar button:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .rsc-toolbar .rsc-sep{width:1px;align-self:stretch;margin:5px 2px;background:var(--dsw-alias-border-l2)}
 .rsc-pop{position:relative;box-sizing:border-box;width:360px;max-width:calc(100vw - 24px);background:var(--dsw-alias-bg-base);border-radius:var(--dsw-radius-xl,16px);box-shadow:${ELEVATION};padding:12px 12px 8px}
 .rsc-pop.rsc-closable .rsc-quote{margin-right:24px}
@@ -158,6 +159,7 @@ window.__ModuleLoader__.load({
 ::highlight(${HIGHLIGHT_ALT}){text-decoration:underline wavy ${ACCENT_ALT};text-decoration-thickness:1.5px;text-underline-offset:3px}
 ::highlight(${HIGHLIGHT_SENT}){text-decoration:underline wavy color-mix(in srgb,${ACCENT} 40%,transparent);text-decoration-thickness:1.5px;text-underline-offset:3px}
 html[data-rsc-mark-hover] [data-conversation-session] *,html[data-rsc-mark-hover] [data-dsh-side-chat] *{cursor:pointer!important}
+.rsc-tab [data-chat-flow-kind="inherited-history"]{display:none}
 .rsc-tab{width:100%;min-width:0;height:100%;min-height:0;display:flex;flex-direction:column}
 .rsc-empty{flex:1;display:flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-secondary);font-size:14px}
 .rsc-composer{margin:0 12px 12px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-xl,16px);background:var(--dsw-alias-bg-base);display:flex;align-items:flex-end;gap:8px;font-size:14px;line-height:22px}
@@ -510,6 +512,10 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
       try {
         const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null');
         if (saved !== null && typeof saved === 'object' && saved.chats !== null && typeof saved.chats === 'object') state = { ...empty(), ...saved };
+        // A page reload drops in-flight callbacks. Let the user retry an unsent draft.
+        for (const chat of Object.values(state.chats)) {
+          if (chat?.status === 'sending' && !chat.forkId) delete chat.status;
+        }
       } catch { /* start empty */ }
       const listeners = new Set();
       return {
@@ -541,23 +547,7 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
     function useStoreValue(store, select) {
       return useSyncExternalStore(store.subscribe, () => select(store.get()));
     }
-    /** Highest turn number carried by the fork's inherited event window. */
-    function maxTurn(entries) {
-      let max = -1;
-      for (const entry of entries) {
-        const turn = entry?.event?.data?.turn;
-        if (typeof turn === 'number' && turn > max) max = turn;
-      }
-      return max;
-    }
-    function hideTurnsCss(chatId, through) {
-      if (through < 0) return '';
-      const scope = `[data-dsh-side-chat="${window.CSS.escape(chatId)}"]`;
-      const selectors = [];
-      for (let turn = 0; turn <= through; turn++) selectors.push(`${scope} [data-chat-turn="${turn}"]`);
-      // Older pages hold only inherited turns, so the pager has nothing to show either.
-      return `${selectors.join(',')},${scope} [class*="_older"]{display:none!important}`;
-    }
+    const SIDE_RETAIN = { source: 'sideChat', facets: { conversation: true } };
 
     // ---------------------------------------------------------------- composer helpers
 
@@ -761,8 +751,8 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
 
         // ------------------------------------------------ side chat lifecycle
 
-        /** Fork references taken by the first send, handed to the tab body so the Session never drops in between. */
-        const handoff = new Map();
+        let disposed = false;
+        ctx.effect(() => () => { disposed = true; }, 'reply-and-side-chat: pending sends');
 
         function openSideChat(quote) {
           ctx.sidebarRight.openTab(KIND, quote === undefined ? {} : { params: { quote } });
@@ -771,6 +761,16 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
           if (store.get().chats[chatId] !== undefined) return;
           const draft = quote === undefined ? '' : `${quote.split('\n').map((line) => `> ${line}`).join('\n')}\n\n`;
           store.update((s) => ({ ...s, chats: { ...s.chats, [chatId]: { id: chatId, parent, created: Date.now(), draft } } }));
+        }
+        function retainSideChat(forkId) {
+          const held = ctx.sessions.retain(forkId, SIDE_RETAIN);
+          try {
+            ctx.uiConversation.binding(held.binding).setInheritedHistoryFolded(true);
+            return held;
+          } catch (error) {
+            held.release();
+            throw error;
+          }
         }
         /** Tabs currently open in the right sidebar, when the controller publishes them. */
         const openTabs = ctx.sidebarRight.openTabs;
@@ -786,42 +786,48 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
         async function startSideChat(chatId, text) {
           const chat = store.get().chats[chatId];
           if (chat === undefined || chat.forkId !== undefined || chat.status === 'sending') return;
-          patchChat(store, chatId, { status: 'sending', error: undefined });
-          let reference;
-          let binding;
+          patchChat(store, chatId, { status: 'sending', draft: text, error: undefined });
+          let forkId;
+          let attached = false;
+          const active = () => !disposed && store.get().chats[chatId] !== undefined;
           try {
-            const forkId = await ctx.sessions.fork({ sessionId: chat.parent, increaseTitle: false });
-            reference = ctx.sessions.retain(forkId, { source: 'sideChat' });
-            binding = await reference.ready;
-            const hideThroughTurn = maxTurn(binding.eventSource.getSnapshot().entries);
-            handoff.set(forkId, reference);
-            reference = undefined;
-            // Archived Sessions refuse every step, so the fork stays live and is only hidden from the session list until closed.
-            patchChat(store, chatId, { forkId, hideThroughTurn, draft: '', status: undefined });
-            renameFork(binding, chat);
-            // beginSubmission only shows the local echo; prompt() with its request id delivers the message.
-            const submission = binding.session.beginSubmission({ mode: 'queue', text, attachments: [] });
-            const result = await binding.session.prompt([{ type: 'text', text }], 'queue', undefined, submission.requestId);
-            if (result.ok !== true) {
-              submission.abandon();
-              throw new Error(failureText(result.error));
-            }
-          } catch (error) {
-            reference?.release();
-            patchChat(store, chatId, { status: 'error', error: failureText(error) });
-            // After the fork exists, hand the text back to its composer so the user can resend.
-            if (binding !== undefined && store.get().chats[chatId]?.forkId !== undefined) {
+            forkId = await ctx.sessions.fork({
+              sessionId: chat.parent, origin: 'side', increaseTitle: false,
+              onCreated: (id) => { forkId = id; },
+            });
+            if (!active()) return;
+            // The send and the mounted chat own independent lifetimes, even when the tab closes mid-request.
+            await ctx.sessions.using(forkId, SIDE_RETAIN, async ({ binding }) => {
+              if (!active()) return;
+              const snapshot = binding.session.getSnapshot();
+              if (snapshot.openState === 'error') throw snapshot.openError;
+              attached = true;
+              patchChat(store, chatId, { forkId, draft: '', status: undefined });
+              renameFork(binding, chat);
+              let submission;
               try {
-                ctx.conversation.input.requestDraftInitialization(binding, { prompt: text, whenDraftExists: 'keep' });
-              } catch { /* the error line still shows */ }
-            }
+                submission = binding.session.beginSubmission({ mode: 'queue', text, attachments: [] });
+                const result = await binding.session.prompt([{ type: 'text', text }], 'queue', undefined, submission.requestId);
+                if (!result.ok) throw result.error;
+              } catch (error) {
+                submission?.abandon();
+                if (active()) ctx.conversation.input.requestDraftInitialization(binding, { prompt: text, whenDraftExists: 'keep' });
+                throw error;
+              }
+            });
+          } catch (error) {
+            if (active()) patchChat(store, chatId, { status: 'error', error: failureText(error) });
+          } finally {
+            if (forkId && !attached) await archive(forkId);
           }
         }
         /** Name the fork after its side chat so it is recognizable in the archived list. */
         function renameFork(binding, chat) {
           const parentTitle = ctx.sessions.list.getSnapshot().byId?.[chat.parent]?.title;
           const title = typeof parentTitle === 'string' && parentTitle.trim() !== '' ? `${t('tab.fallback')} · ${parentTitle}` : t('tab.fallback');
-          binding.session.rename(title).catch((error) => console.warn('[reply-and-side-chat] rename failed', error));
+          binding.session.rename(title).then((result) => {
+            if (!result.ok) throw result.error;
+          }).catch((error) => console.warn('[reply-and-side-chat] rename failed', error));
         }
         function failureText(error) {
           if (error instanceof Error) return error.message;
@@ -857,7 +863,35 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
 
         const quoteBook = createBook();
         /** Bridge from the reply summary to the selection layer, which owns every popover. */
-        const layer = { openQuote: undefined };
+        const layer = { openQuote: undefined, reply: undefined, hideToolbar: undefined };
+        const nativeSelections = new Set();
+
+        function SelectionActions({ sessionId, readText, clearSelection, dismiss, t }) {
+          const selection = window.getSelection();
+          const range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
+          const allowed = range && selectionTarget(range)?.sessionId === sessionId;
+          useLayoutEffect(() => {
+            if (!allowed) return;
+            nativeSelections.add(sessionId);
+            layer.hideToolbar?.(sessionId);
+            return () => { nativeSelections.delete(sessionId); };
+          }, [sessionId, allowed]);
+          if (!allowed) return null;
+          const act = (reply) => {
+            const text = readText();
+            if (text === null) return dismiss();
+            if (reply) layer.reply?.(sessionId, text, range.cloneRange());
+            else openSideChat(text);
+            clearSelection();
+            dismiss();
+          };
+          return h('span', { className: 'rsc-native', onPointerDown: (event) => event.preventDefault() },
+            h('button', { type: 'button', onClick: () => act(false) }, t('toolbar.sideChat')),
+            h('button', { type: 'button', onClick: () => act(true) }, t('toolbar.reply')));
+        }
+        ctx.slots.inject('conversation.chat.selection-actions', () => ctx.slots.register({
+          name: 'conversation.chat.selection-actions', id: 'reply-and-side-chat.actions', locale: NS,
+        }, SelectionActions));
 
         const PROSE = 'p, li, td, th, h1, h2, h3, h4, h5, h6, blockquote';
         /** Harness controls are buttons; inline buttons inside prose (file mentions and the like) are message text. */
@@ -879,7 +913,7 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
           if (item === null) return false;
           const kind = item.getAttribute('data-chat-flow-kind');
           if (kind === 'assistant-step') return true;
-          if (kind === 'user') return element.closest('[data-slot="conversation.user.text.node"]') !== null;
+          if (kind === 'user') return element.closest('[data-message-bubble]') !== null;
           return false;
         }
         /** Every non-blank piece of text inside the range must be message content. */
@@ -996,6 +1030,28 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
           }, []);
 
           useEffect(() => {
+            layer.hideToolbar = (sessionId) => {
+              const mode = modeRef.current;
+              if (mode?.kind === 'toolbar' && mode.target.sessionId === sessionId) {
+                modeRef.current = null;
+                setMode(null);
+              }
+            };
+            layer.reply = (sessionId, text, range, toolbar) => {
+              if (api.guarded(modeRef.current)) return api.shake();
+              const twin = marksRef.current.find((mark) => mark.sessionId === sessionId
+                && compact(mark.quote) === compact(text) && covers(range, mark.range));
+              if (twin) {
+                api.openMark(twin, toolbar && range.getBoundingClientRect().left + toolbar.dx, 'edit', toolbar?.id);
+                window.getSelection()?.removeAllRanges();
+                return;
+              }
+              api.show({
+                kind: 'compose', id: toolbar?.id ?? ++modeSeq, target: { sessionId }, text, range,
+                anchor: anchorOf(range), column: columnOf(range.commonAncestorContainer),
+                dx: toolbar?.dx ?? range.getBoundingClientRect().width / 2,
+              });
+            };
             layer.openQuote = (sessionId, occurrenceId, fallback, kind = 'view') => {
               if (api.guarded(modeRef.current)) {
                 api.shake();
@@ -1014,11 +1070,14 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
             };
             return () => {
               layer.openQuote = undefined;
+              layer.reply = undefined;
+              layer.hideToolbar = undefined;
             };
           }, []);
 
           useEffect(() => {
             let press = null;
+            let evaluateTimer;
             const evaluate = (point) => {
               const current = modeRef.current;
               if (current !== null && !current.leaving && current.kind !== 'toolbar') return false;
@@ -1029,10 +1088,11 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
               const range = selection.getRangeAt(0).cloneRange();
               const target = selectionTarget(range);
               if (target === undefined) return false;
+              if (nativeSelections.has(target.sessionId)) return true;
               const rect = range.getBoundingClientRect();
               const x = point === undefined ? rect.left + rect.width / 2 : Math.min(Math.max(point.x, rect.left), rect.right);
               const id = current !== null && !current.leaving && current.kind === 'toolbar' ? current.id : ++modeSeq;
-              api.show({ id, kind: 'toolbar', range, text: text.trim(), target, anchor: anchorOf(range), column: columnOf(range.commonAncestorContainer), dx: x - rect.left });
+              api.show({ id, kind: 'toolbar', range, text: text.trim(), target, column: columnOf(range.commonAncestorContainer), dx: x - rect.left });
               return true;
             };
             const inLayer = (event) => layerRef.current !== null && event.target instanceof Node && layerRef.current.contains(event.target);
@@ -1055,7 +1115,8 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
               press = null;
               if (inLayer(event)) return;
               const up = { x: event.clientX, y: event.clientY };
-              setTimeout(() => {
+              clearTimeout(evaluateTimer);
+              evaluateTimer = setTimeout(() => {
                 if (evaluate(up)) return;
                 if (Math.abs(up.x - down.x) > 4 || Math.abs(up.y - down.y) > 4) return;
                 const selection = window.getSelection();
@@ -1065,7 +1126,10 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
               }, 0);
             };
             const onKeyUp = (event) => {
-              if (event.shiftKey || event.key === 'Shift') evaluate();
+              if (event.shiftKey || event.key === 'Shift') {
+                clearTimeout(evaluateTimer);
+                evaluateTimer = setTimeout(evaluate, 0);
+              }
             };
             // Esc closes every state, unsaved text included: it is the deliberate way out, like the close or cancel button.
             const onKeyDown = (event) => {
@@ -1117,6 +1181,7 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
               document.removeEventListener('mousemove', onMouseMove);
               window.removeEventListener('scroll', onScroll, true);
               window.removeEventListener('resize', onScroll);
+              clearTimeout(evaluateTimer);
               cancelAnimationFrame(frame);
               document.documentElement.removeAttribute('data-rsc-mark-hover');
             };
@@ -1204,9 +1269,7 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
             if (!(book.get(current.sessionId) ?? []).some((quote) => quote.occurrenceId === current.occurrenceId)) api.close();
           }, [book]);
 
-          const hiddenRows = useStoreValue(store, (s) => Object.values(s.chats).filter((c) => c.forkId !== undefined).map((c) => c.forkId).join('\n'));
-          const rowsCss = hiddenRows === '' ? null : h('style', null, `${hiddenRows.split('\n').map((id) => `[data-row-key="session:${window.CSS.escape(id)}"]`).join(',')}{display:none!important}`);
-          const idle = h(Fragment, null, h(Style), rowsCss);
+          const idle = h(Style);
           if (mode === null) return idle;
           const rect = rectOf(mode);
           if (rect === null) return idle;
@@ -1230,17 +1293,7 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
               h('span', { className: 'rsc-sep' }),
               h('button', {
                 type: 'button',
-                onClick: () => {
-                  // Exactly the text of a pending reply again: edit that reply rather than adding a twin.
-                  const twin = marksRef.current.find((mark) => mark.sessionId === mode.target.sessionId
-                    && compact(mark.quote) === compact(mode.text) && covers(mode.range, mark.range));
-                  if (twin === undefined) {
-                    api.show({ ...mode, kind: 'compose' });
-                    return;
-                  }
-                  api.openMark(twin, rect.left + mode.dx, 'edit', mode.id);
-                  clearSelection();
-                },
+                onClick: () => layer.reply?.(mode.target.sessionId, mode.text, mode.range, mode),
               }, t('toolbar.reply')));
           } else if (mode.kind === 'compose') {
             body = h(ComposePopover, {
@@ -1278,7 +1331,7 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
               },
             });
           }
-          return h(Fragment, null, h(Style), rowsCss,
+          return h(Fragment, null, h(Style),
             h('div', { ref: layerRef, className: `rsc-layer ${at.above ? 'rsc-above' : 'rsc-below'}${mode.leaving ? ' rsc-leaving' : ''}`, style: position },
               h('div', { ref: shakeRef, className: 'rsc-shake' },
                 h('div', { key: mode.id, className: popover ? 'rsc-anim rsc-grow' : 'rsc-anim' }, body))));
@@ -1511,7 +1564,7 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
 
         // ------------------------------------------------ side chat tab
 
-        function SideChatTab({ sessionId, useTabInfo, SessionProvider, renderSlot, t }) {
+        function SideChatTab({ sessionId, useTabInfo, SessionProvider, renderSlot, t, start, retain }) {
           const { tab } = useTabInfo();
           const chatId = tab.contentId;
           const chat = useStoreValue(store, (s) => s.chats[chatId]);
@@ -1527,11 +1580,11 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
           return h('div', { className: 'rsc-tab', 'data-dsh-side-chat': chatId, 'data-dsh-side-chat-fork': chat.forkId ?? '' },
             h(Style),
             chat.forkId === undefined
-              ? h(PreForkView, { chat, t })
-              : h(ForkView, { chat, SessionProvider, renderSlot, t }));
+              ? h(PreForkView, { chat, t, start })
+              : h(ForkView, { chat, SessionProvider, renderSlot, t, retain }));
         }
 
-        function PreForkView({ chat, t }) {
+        function PreForkView({ chat, t, start }) {
           const [draft, setDraft] = useState(chat.draft ?? '');
           const inputRef = useRef(null);
           const sending = chat.status === 'sending';
@@ -1548,7 +1601,7 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
           }, [draft]);
           const send = () => {
             if (sending || draft.trim() === '') return;
-            startSideChat(chat.id, draft.trim());
+            start(chat.id, draft.trim());
           };
           return h(Fragment, null,
             h('div', { className: 'rsc-empty' }, t('empty')),
@@ -1579,22 +1632,18 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
               }, h(Icon, { d: ICON_SEND }))));
         }
 
-        function ForkView({ chat, SessionProvider, renderSlot, t }) {
+        function ForkView({ chat, SessionProvider, renderSlot, t, retain }) {
           const [reference, setReference] = useState(null);
           useEffect(() => {
-            const taken = handoff.get(chat.forkId);
-            handoff.delete(chat.forkId);
-            const held = taken ?? ctx.sessions.retain(chat.forkId, { source: 'sideChat' });
+            const held = retain(chat.forkId);
             setReference(held);
             if (chat.archived === true) {
               ctx.uiWorkspace.unarchiveSession(chat.forkId).then(() => patchChat(store, chat.id, { archived: false }), () => {});
             }
             return () => held.release();
           }, [chat.forkId]);
-          const hide = useMemo(() => hideTurnsCss(chat.id, chat.hideThroughTurn ?? -1), [chat.id, chat.hideThroughTurn]);
-          if (reference === null) return null;
+          if (reference === null || reference.sessionId !== chat.forkId) return null;
           return h(Fragment, null,
-            hide === '' ? null : h('style', null, hide),
             chat.status === 'error' ? h('div', { className: 'rsc-status rsc-bad' }, t('error.send', { message: chat.error ?? '' })) : null,
             h(SessionProvider, { session: reference, children: renderSlot(CHILD_SLOT, {}) }));
         }
@@ -1614,6 +1663,7 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
             variant: 'embedded',
             phase: settling ? 'settling' : hero ? 'hero' : 'active',
             hero,
+            onWorkspaceSelected: (workspaceId, adopt) => ctx.uiWorkspace.openWorkspace(workspaceId, adopt),
           }, { slots: { views: FixedChatView } });
         }
 
@@ -1632,6 +1682,7 @@ body[data-ds-dark-theme] .rsc-bubble-quote:hover{color:var(--dsw-alias-label-pri
           name: 'sidebar.right.pane.tab',
           key: TAB_ID,
           locale: NS,
+          inject: () => ({ start: startSideChat, retain: retainSideChat }),
           children: { [CHILD_SLOT]: { kind: 'single', scope: 'session' } },
         }, SideChatTab));
         ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
